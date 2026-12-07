@@ -17,7 +17,7 @@ if (fs.existsSync(envPath)) {
 
 const PORT = Number(process.env.PORT || 3000);
 const MODEL = process.env.OPENROUTER_MODEL || 'openrouter/free';
-const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 30000);
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 90000);
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
 const TAVILY_API_KEY = process.env.TAVILY_API_KEY || '';
 
@@ -301,20 +301,46 @@ async function tavilySearch(query) {
   return Array.isArray(data?.results) ? data.results : [];
 }
 
-async function analyze(body) {
-  if (!OPENROUTER_API_KEY || OPENROUTER_API_KEY.includes('PASTE_YOUR')) {
-    throw new Error('OPENROUTER_API_KEY is not configured. Open the .env file and paste your OpenRouter API key.');
-  }
-  if (!TAVILY_API_KEY || TAVILY_API_KEY.includes('PASTE_YOUR')) {
-    throw new Error('TAVILY_API_KEY is not configured. Open the .env file and paste your Tavily API key.');
-  }
+const AI_READY = () => Boolean(OPENROUTER_API_KEY && !OPENROUTER_API_KEY.includes('PASTE_YOUR'));
+const WEB_READY = () => Boolean(TAVILY_API_KEY && !TAVILY_API_KEY.includes('PASTE_YOUR'));
 
+// One place for every OpenRouter call. Free models are often rate-limited or return
+// empty text, so each call gets one automatic retry before the caller falls back.
+async function callOpenRouter(messages, { maxTokens, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  let lastError = 'No response';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENROUTER_API_KEY}`, 'HTTP-Referer': 'https://smart-inventory.onrender.com', 'X-Title': 'Smart Inventory UAE' },
+        body: JSON.stringify({ model: MODEL, messages, ...(maxTokens ? { max_tokens: maxTokens } : {}) })
+      }, timeoutMs);
+      const raw = await response.text();
+      let data; try { data = JSON.parse(raw); } catch { throw new Error(`AI service returned an invalid response (${response.status}).`); }
+      if (!response.ok) throw new Error(data?.error?.message || (typeof data?.error === 'string' ? data.error : '') || `AI service error (${response.status}).`);
+      const content = data?.choices?.[0]?.message?.content;
+      const text = (Array.isArray(content) ? content.map(x => typeof x === 'string' ? x : (x?.text || '')).join('') : String(content || '')).trim();
+      if (!text) throw new Error('The AI model returned an empty response.');
+      return text;
+    } catch (err) {
+      lastError = err.name === 'AbortError' ? 'The AI model took too long to respond.' : err.message;
+      console.warn(`OpenRouter attempt ${attempt} failed: ${lastError}`);
+      if (attempt < 2) await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+  throw new Error(lastError);
+}
+
+async function analyze(body) {
   const country = String(body?.country || '').trim();
   const region = String(body?.region || '').trim();
   const field = String(body?.field || '').trim();
   const rows = cleanRows(body?.rows);
   if (!country || !field || !rows.length) throw new Error('Country, business field, and at least one product are required.');
   if (!/united arab emirates|uae/i.test(country)) throw new Error('This Smart Inventory version is UAE-only. Enter United Arab Emirates or UAE as the country.');
+
+  // No AI key: still return the full local analysis (signals, charts, Orange products).
+  if (!AI_READY()) return fallbackResult(rows, country, region, field, [], 'The AI key is not configured on the server.');
 
   const location = region ? `${region}, United Arab Emirates` : 'United Arab Emirates';
   const productNames = rows.map(r => r.product).join(', ');
@@ -326,15 +352,12 @@ async function analyze(body) {
     `${location} ${field} UAE 2026 market demand trends consumer products competition`
   ];
 
-  const searchResults = [];
-  for (const q of queries) {
-    try {
-      const results = await tavilySearch(q);
-      searchResults.push(...results.map(r => ({ title: r.title, url: r.url, content: r.content || '' })));
-    } catch (err) {
-      console.error('Tavily search skipped:', err.message);
-    }
-  }
+  // Independent market searches run concurrently to reduce total wait time.
+  const searchBatches = !WEB_READY() ? [] : await Promise.all(queries.map(async q => {
+    try { return await tavilySearch(q); }
+    catch (err) { console.error('Tavily search skipped:', err.message); return []; }
+  }));
+  const searchResults = searchBatches.flat().map(r => ({ title: r.title, url: r.url, content: r.content || '' }));
 
   const uniqueSources = [];
   const seen = new Set();
@@ -392,29 +415,13 @@ Also provide:
 Return ONLY valid JSON in this shape:
 {"marketSummary":"...","marketItems":[{"product":"...","market":"...","demand":"...","competition":"...","implication":"..."}],"businessTakeaway":"..."}`;
 
-  const apiResponse = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENROUTER_API_KEY}`, 'HTTP-Referer': 'http://localhost:3000', 'X-Title': 'Smart Inventory' },
-    body: JSON.stringify({
-      model: MODEL,
-      messages: [{ role: 'user', content: prompt + '\n\nReturn ONLY a single JSON object. Do not use Markdown fences. Do not add commentary before or after the JSON.' }],
-    })
-  });
-
-  const raw = await apiResponse.text();
-  let data;
-  try { data = JSON.parse(raw); } catch { throw new Error(`OpenRouter returned an invalid response (${apiResponse.status}).`); }
-  if (!apiResponse.ok) {
-    console.error('OpenRouter error:', data?.error || data);
-    return fallbackResult(rows, country, region, field, uniqueSources);
+  let outputText;
+  try {
+    outputText = await callOpenRouter([{ role: 'user', content: prompt + '\n\nReturn ONLY a single JSON object. Do not use Markdown fences. Do not add commentary before or after the JSON.' }]);
+  } catch (err) {
+    console.error('OpenRouter analysis failed:', err.message);
+    return fallbackResult(rows, country, region, field, uniqueSources, err.message);
   }
-
-  let output = data?.choices?.[0]?.message?.content ?? '';
-  if (Array.isArray(output)) {
-    output = output.map(part => typeof part === 'string' ? part : (part?.text || '')).join('');
-  }
-  const outputText = String(output).trim();
-  if (!outputText) throw new Error('OpenRouter returned no analysis. Please try again.');
 
   // Free models do not always return perfectly clean JSON even when JSON mode is requested.
   // Accept fenced JSON or JSON surrounded by a short explanatory sentence.
@@ -432,7 +439,7 @@ Return ONLY valid JSON in this shape:
   const parsed = extractJson(outputText);
   if (!parsed || typeof parsed !== 'object') {
     console.error('OpenRouter raw content:', outputText.slice(0, 4000));
-    return fallbackResult(rows, country, region, field, uniqueSources);
+    return fallbackResult(rows, country, region, field, uniqueSources, 'The AI reply could not be read.');
   }
 
   // Never allow a missing/empty AI field to make the Research page look blank.
@@ -473,7 +480,7 @@ function buildResearchSummary(rows, region, field, sources) {
   return `This analysis is scoped to ${place} and the ${field} business. No usable live research sources were returned, so the inventory recommendations are based on the sales data you entered. Verify local UAE competition, prices and demand before making purchasing decisions.`;
 }
 
-function fallbackResult(rows, country, region, field, sources) {
+function fallbackResult(rows, country, region, field, sources, reason = '') {
   const marketItems = rows.map(r => ({
     product: r.product,
     market: sources.length ? `Live UAE research was retrieved for ${r.product}, but the AI summary was unavailable. Review the linked sources before making a decision.` : `No live research result was available for ${r.product}.`,
@@ -483,13 +490,65 @@ function fallbackResult(rows, country, region, field, sources) {
   }));
   return {
     context: { country: 'United Arab Emirates', region, field },
-    marketSummary: `UAE-focused analysis for ${field}. The inventory signals below are calculated directly from your sales data. ${sources.length ? 'Live UAE research was also retrieved, but the AI summary could not be parsed, so the site is showing a safe fallback instead of leaving the results blank.' : 'Live research was unavailable, so the site is showing a safe data-based fallback.'}`,
+    marketSummary: `UAE-focused analysis for ${field}. The inventory signals below are calculated directly from your sales data. ${sources.length ? 'Live UAE research was retrieved (see sources), but the AI summary was unavailable, so the site is showing a data-based view instead of leaving the results blank.' : 'Live research was unavailable, so the site is showing a data-based view.'}${reason ? ' Reason: ' + reason : ''}`,
+    localFallback: true,
     marketItems,
     businessTakeaway: 'Use the sales signals as the starting point and verify local UAE prices, competitors and demand before making the final decision.',
     orangeProducts: getOrangeProducts(field),
     analysis: rows,
     sources: sources.slice(0, 12).map(r => ({ url: r.url, title: r.title }))
   };
+}
+
+async function answerChat(body) {
+  const message = String(body?.message || '').trim().slice(0, 1200);
+  if (!message) throw new Error('Type a question first.');
+  const history = Array.isArray(body?.history) ? body.history.slice(-10).map(m => ({ role: m?.role === 'assistant' ? 'assistant' : 'user', content: String(m?.content || '').slice(0, 1800) })) : [];
+  const business = body?.business || {};
+  const inventory = Array.isArray(body?.inventory) ? body.inventory.slice(0, 100) : [];
+  const analysis = body?.analysis && typeof body.analysis === 'object' ? body.analysis : null;
+  const system = `You are Smart AI, the helpful assistant inside Smart Inventory UAE. Help users understand their uploaded inventory, sales changes, stock signals, profit per unit, and available market research. Be concise, practical and honest. Never invent live market facts, prices, competitor details or source findings. Distinguish calculations from market research. The inventory status is a decision-support signal, not an instruction; the business owner makes the final decision. If the data is missing, say so and ask for the relevant information. Do not claim to have searched the live web unless that evidence is present in the supplied analysis.
+BUSINESS: ${JSON.stringify({country:business.country,region:business.region,field:business.field})}
+INVENTORY DATA: ${JSON.stringify(inventory)}
+CURRENT ANALYSIS CONTEXT: ${JSON.stringify(analysis ? {context:analysis.context,marketSummary:analysis.marketSummary,marketItems:analysis.marketItems,businessTakeaway:analysis.businessTakeaway,orangeProducts:analysis.orangeProducts,sources:analysis.sources} : null)}`;
+  if (!AI_READY()) return { reply: localChatAnswer(message, inventory, analysis), offline: true };
+  try {
+    const reply = await callOpenRouter([{ role: 'system', content: system }, ...history, { role: 'user', content: message }], { maxTokens: 700, timeoutMs: 45000 });
+    return { reply: reply.slice(0, 5000) };
+  } catch (err) {
+    console.error('Chat AI failed, using offline answer:', err.message);
+    return { reply: localChatAnswer(message, inventory, analysis), offline: true };
+  }
+}
+
+// Offline assistant: answers common inventory questions from the user's own numbers
+// when the free AI model is unavailable. No external calls, no cost.
+function localChatAnswer(message, inventory, analysis) {
+  const q = message.toLowerCase();
+  const rows = (Array.isArray(analysis?.analysis) && analysis.analysis.length ? analysis.analysis : inventory).map(r => {
+    const prev = Number(r.previousSales) || 0, curr = Number(r.currentSales) || 0;
+    const change = r.salesChangePercent ?? (prev > 0 ? ((curr - prev) / prev) * 100 : curr > 0 ? 100 : 0);
+    const price = Number(r.sellingPrice) || 0, cost = Number(r.costPrice) || 0;
+    const profit = Number(r.profitPerUnit ?? price - cost) || 0;
+    return { name: String(r.product || ''), prev, curr, stock: Number(r.currentStock) || 0, profit, change: Number(change), status: r.status || classify(Number(change)) };
+  }).filter(r => r.name);
+  const note = '\n\n(Offline answer from your own data — the AI model is unavailable right now.)';
+  if (!rows.length) return 'Add some products on Page 2 first, then I can answer questions about them.' + note;
+  const list = arr => arr.map(r => `• ${r.name} (${r.change >= 0 ? '+' : ''}${r.change.toFixed(1)}% sales, stock ${r.stock}, profit/unit ${r.profit.toFixed(2)})`).join('\n');
+  const by = s => rows.filter(r => r.status === s);
+  const named = rows.find(r => q.includes(r.name.toLowerCase()));
+  if (named) {
+    const cover = named.curr > 0 ? (named.stock / named.curr).toFixed(1) : 'n/a';
+    const verdict = named.status === 'green' ? 'STOCK MORE' : named.status === 'red' ? 'STOCK LESS' : 'WATCH';
+    return `${named.name}: sales went from ${named.prev} to ${named.curr} (${named.change >= 0 ? '+' : ''}${named.change.toFixed(1)}%). Stock is ${named.stock}, which covers about ${cover} periods at current sales. Profit per unit is ${named.profit.toFixed(2)}. Signal: ${verdict}.` + note;
+  }
+  if (/restock|stock more|buy more|increase|order more|green/.test(q)) return (by('green').length ? 'Products with a STOCK MORE signal (sales up 20%+):\n' + list(by('green')) : 'No products have a STOCK MORE signal right now.') + note;
+  if (/reduce|stock less|stop|cut|decreas|falling|red/.test(q)) return (by('red').length ? 'Products with a STOCK LESS signal (sales down 20%+):\n' + list(by('red')) : 'No products have a STOCK LESS signal right now.') + note;
+  if (/watch|monitor|stable|yellow/.test(q)) return (by('yellow').length ? 'Products to WATCH (sales within ±20%):\n' + list(by('yellow')) : 'No products are in the WATCH group.') + note;
+  if (/profit|margin|earn/.test(q)) { const s = [...rows].sort((a, b) => b.profit - a.profit); return `Highest profit per unit: ${s[0].name} (${s[0].profit.toFixed(2)}). Lowest: ${s[s.length - 1].name} (${s[s.length - 1].profit.toFixed(2)}).\n` + list(s) + note; }
+  if (/best|top|sell/.test(q)) { const s = [...rows].sort((a, b) => b.curr - a.curr); return `Best seller this period: ${s[0].name} with ${s[0].curr} units.\n` + list(s) + note; }
+  if (/new product|orange|suggest|try/.test(q)) { const o = analysis?.orangeProducts || []; return (o.length ? 'New products worth testing:\n' + o.map(x => `• ${x.name} — ${x.reason}`).join('\n') : 'Run the analysis on Page 3 to get new-product suggestions.') + note; }
+  return `Here is a quick summary of your ${rows.length} products: ${by('green').length} STOCK MORE, ${by('yellow').length} WATCH, ${by('red').length} STOCK LESS.\nTry asking: "Which products should I restock?", "Which have the best profit?", or name a product.` + note;
 }
 
 function sendJson(res, status, value) {
@@ -524,6 +583,16 @@ function serveStatic(req, res) {
 }
 
 const server = http.createServer(async (req, res) => {
+  if (req.method === 'POST' && req.url.startsWith('/api/chat')) {
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 1_000_000) req.destroy(); });
+    req.on('end', async () => {
+      try { const parsed = JSON.parse(body || '{}'); sendJson(res, 200, await answerChat(parsed)); }
+      catch (e) { console.error('Chat error:', e); sendJson(res, 500, { error: e.message || 'The assistant could not respond.' }); }
+    });
+    return;
+  }
+
   if (req.method === 'GET' && req.url.startsWith('/api/health')) {
     return sendJson(res, 200, {
       ok: true,
